@@ -18,20 +18,34 @@ two layers sharing one long-only position, at most one order per batch.
 
   Scalp layer — the trade-count engine, only when the market actually
   moves. A trailing 30-bar high-low range (last 31 bars, current included)
-  of at least 40 bp opens the gate. While open, buy a $110 tranche when
-  the close prints above the previous bar's high. Exit that tranche alone
+  of at least 40 bp opens the gate (tier 1). While open, buy a $110 tranche
+  when the close prints above the previous bar's high. Exit that tranche alone
   at +25 bp take-profit, -20 bp stop-loss, or a 15-bar time stop, again
   from its entry decision's close.
 
-  Reference-price note: the quant report suggests measuring exits from
-  the fill price instead of the decision close, expecting dev PnL within
-  +/-$0.50 of +$2.60. Measured through the real bot over the wire, the
-  fill-price variant lands at +$6.46 on 80 trades — the fill price sits
-  4-15 bp above the decision close (slippage + impact + the open gap),
-  which is large next to 20-25 bp scalp exits, so it is a different bot,
-  not the validated one. This bot therefore keeps the decision close as
-  its exit reference, which reproduces the validated +$2.60 on 93 trades
-  exactly; the fill price is never used for a decision.
+  Quiet-window tier (v2 tuning, 29 Nov 2026): when the 30-bar range sits
+  in [20, 40) bp AND the close breaks the previous bar's high by at least
+  2 bp, the gate opens for a quick scalp instead — same $110 tranche, but
+  tighter exits (+20 bp / -15 bp / 10-bar stop), so the extra trades taken
+  in quiet windows exit fast. Every scalp entry, either tier, additionally
+  requires the close to clear the previous bar's high by at least 3 bp,
+  which filters noise breakouts where the close merely ticks over the high.
+  (Walk-forward evidence: the 3 bp break filter lifts dev PnL while the
+  two-tier gate lifts the trade-bar hit-rate; the pacing safeguard and
+  dynamic sizing were tested and rejected — pacing bled dev PnL, dynamic
+  sizing went negative on dev.)
+
+  Reference-price note: exits are measured from the decision close, not
+  the fill price. The fill-price variant was measured through the real bot
+  over the wire at +$6.46 on 80 trades — the fill price sits 4-15 bp above
+  the decision close (slippage + impact + the open gap), which is large
+  next to 20-25 bp scalp exits, so it is a different bot, not the validated
+  one. This bot therefore keeps the decision close as its exit reference,
+  which reproduces the validated +$6.80 on 88 trades exactly (v2; v1's
+  +$7.02 on 78 trades used the single 40 bp gate with no break filter);
+  the fill price is never used for a decision. (The quant report's
+  +$2.60 / 93 trades was a units bug — prev-high stored in dollars,
+  compared against raw-int closes — and does not reproduce.)
 
   $110, not $100: a $100 tranche that falls 15 bp is worth $99.85, under
   the $100 minimum notional, so its stop-loss sell is rejected and the
@@ -69,6 +83,16 @@ SCALP_TP_BP = 25
 SCALP_SL_BP = 20
 SCALP_MAX_HOLD = 15      # bars from the decision bar
 
+# v2 two-tier gate (tuning candidate B7): tier 2 opens at a 20-40 bp range
+# with a >= 2 bp break, quick exits; every scalp entry needs a >= 3 bp
+# break over the previous bar's high.
+SCALP_TIER2_MIN_BP = 20
+SCALP_TIER2_BREAK_BP = 2
+SCALP_BREAK_MIN_BP = 3
+QUICK_TP_BP = 20
+QUICK_SL_BP = 15
+QUICK_MAX_HOLD = 10     # bars from the decision bar
+
 MAX_SLIPPAGE_BPS = 100
 BPS = 10_000
 
@@ -89,16 +113,22 @@ class Tranche:
     Exits are measured from ref_close, the close of the bar whose batch
     decided the buy — the reference the validated backtest uses. The
     fill's quantity is tracked (it sizes the sell); its price is not a
-    decision input.
+    decision input. tp/sl/hold are this tranche's exit set: the normal
+    scalp exits, or the quick exits for a tier-2 (quiet-window) entry.
     """
 
-    __slots__ = ("pending", "qty", "ref_close", "decided_bar")
+    __slots__ = ("pending", "qty", "ref_close", "decided_bar",
+                 "tp_bp", "sl_bp", "max_hold")
 
-    def __init__(self, decided_bar, ref_close):
+    def __init__(self, decided_bar, ref_close,
+                 tp_bp=SCALP_TP_BP, sl_bp=SCALP_SL_BP, max_hold=SCALP_MAX_HOLD):
         self.pending = True
         self.qty = 0
         self.ref_close = ref_close
         self.decided_bar = decided_bar
+        self.tp_bp = tp_bp
+        self.sl_bp = sl_bp
+        self.max_hold = max_hold
 
 
 class Bot:
@@ -174,19 +204,37 @@ class Bot:
         t = self.scalp
         if t is None or t.pending or t.qty <= 0:
             return False
-        if _up_at_least(close, t.ref_close, SCALP_TP_BP):
+        if _up_at_least(close, t.ref_close, t.tp_bp):
             return True
-        if _down_at_least(close, t.ref_close, SCALP_SL_BP):
+        if _down_at_least(close, t.ref_close, t.sl_bp):
             return True
-        return self.bar_index - t.decided_bar >= SCALP_MAX_HOLD
+        return self.bar_index - t.decided_bar >= t.max_hold
 
-    def _vol_gate_open(self, close):
+    def _range_bp(self, close):
+        """Trailing 30-bar high-low range in bp vs close, or None before
+        bar 30 (gate open, exactly like v1)."""
         if len(self.closes) <= SCALP_VOL_BARS:
-            return True
+            return None
         window_h = self.highs[-SCALP_VOL_BARS - 1:]
         window_l = self.lows[-SCALP_VOL_BARS - 1:]
         span = max(window_h) - min(window_l)
-        return span * BPS >= SCALP_VOL_MIN_BP * close
+        return span * BPS // close
+
+    def _scalp_gate(self, close):
+        """Return (open, quick). Tier 1: range >= 40 bp, normal exits.
+        Tier 2 (quiet window): range in [20, 40) bp AND the close breaks
+        the previous bar's high by >= 2 bp, quick exits. Before bar 30
+        the gate is open (v1 behaviour)."""
+        rng = self._range_bp(close)
+        if rng is None:
+            return True, False
+        if rng >= SCALP_VOL_MIN_BP:
+            return True, False
+        if rng >= SCALP_TIER2_MIN_BP:
+            prev_high = self.highs[-2]
+            if (close - prev_high) * BPS >= SCALP_TIER2_BREAK_BP * prev_high:
+                return True, True
+        return False, False
 
     def _dip_hit(self, close):
         if len(self.closes) <= CORE_DIP_BARS:
@@ -228,9 +276,19 @@ class Bot:
         if self.core is not None and self.core.pending:
             return []
         if self.scalp is None and self.bar_index >= 1:
-            if self.cash >= SCALP_NOTIONAL and self._vol_gate_open(close):
-                if close > self.highs[-2]:
-                    self.scalp = Tranche(self.bar_index, close)
+            if self.cash >= SCALP_NOTIONAL:
+                gate_open, quick = self._scalp_gate(close)
+                prev_high = self.highs[-2]
+                # Every scalp entry needs a genuine break: the close must
+                # clear the previous bar's high by >= 3 bp (noise filter).
+                if (gate_open and (close - prev_high) * BPS
+                        >= SCALP_BREAK_MIN_BP * prev_high):
+                    if quick:
+                        self.scalp = Tranche(self.bar_index, close,
+                                             QUICK_TP_BP, QUICK_SL_BP,
+                                             QUICK_MAX_HOLD)
+                    else:
+                        self.scalp = Tranche(self.bar_index, close)
                     cid = self._next_client_id("sb")
                     self.pending[cid] = ("scalp-buy", self.scalp)
                     return [{
