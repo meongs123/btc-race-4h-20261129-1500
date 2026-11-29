@@ -49,7 +49,9 @@ replies.
 - Net PnL **7.020129 USDC**, **78 trades**, win rate 0.22, max drawdown
   **1.30%**, fees $5.66 (net PnL at 2x fees still +$1.36), **0 rejected**,
   guardrails met, L1 regrade reproduced byte for byte.
-  `result_sha256 269082da92fa5a373ef0a1a0f8cfc8cedabe944a780cd8f27b18ca1c73602890`
+  `action_log_sha256 f1c86668a9e7ec08e9840cb13841ffa53781339a3b1b5aa83383617229195d97`
+  (stable across README-only commits; the per-commit result hash moves
+  with the README text)
   (process driver: the server's node is v26.13.1 vs local v24.22.1, so
   the server's result hash will differ; the score itself is the bot's).
 - The same numbers come out of an independent wire-level replay of the
