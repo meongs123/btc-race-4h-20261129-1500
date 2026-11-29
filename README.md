@@ -23,10 +23,20 @@ per batch:
   stop-loss, or a **120-bar** time stop, all measured from the entry
   decision's close.
 - **Scalp (the trade-count engine):** only when the trailing 30-bar
-  high-low range (last 31 bars) is **>= 40 bp**. While the gate is open,
+  high-low range (last 31 bars) is **>= 40 bp** (tier 1). While the gate is open,
   buy a **$110** tranche when the close prints **above the previous
   bar's high**. Exit that tranche alone at **+25 bp** take-profit,
   **-20 bp** stop-loss, or a **15-bar** time stop.
+- **Quiet-window tier (v2):** when the 30-bar range sits in **[20, 40) bp**
+  AND the close breaks the previous bar's high by **>= 2 bp**, the gate
+  opens for a quick scalp instead — same $110 tranche, tighter exits
+  (**+20 bp / -15 bp / 10-bar** stop). Every scalp entry, either tier,
+  additionally requires the close to clear the previous bar's high by
+  **>= 3 bp** (noise-breakout filter). Walk-forward tuning (70 candidates
+  over 63 training windows + 21 held-out windows): the two-tier gate
+  lifts the held-out trade-bar hit-rate from 33% to 71% at essentially
+  unchanged dev PnL; pacing and dynamic sizing were tested and rejected
+  (pacing bled dev PnL, dynamic sizing went negative on dev).
 - **Why $110, not $100:** a $100 tranche that falls 15 bp is worth
   $99.85, under the $100 minimum notional, so its stop-loss sell is
   rejected and the tranche gets stuck long. $110 exits stay above
@@ -44,25 +54,33 @@ replies.
 
 ## Local grade (dev window, 1,440 bars)
 
-`grade-local --driver process` on the kit (Python 3.13.18):
+`grade-local --driver process` on the kit (Python 3.13.18), commit
+`971bce1` (v2):
 
-- Net PnL **7.020129 USDC**, **78 trades**, win rate 0.22, max drawdown
-  **1.30%**, fees $5.66 (net PnL at 2x fees still +$1.36), **0 rejected**,
+- Net PnL **6.801153 USDC**, **88 trades**, win rate 0.20, max drawdown
+  **1.42%**, exposure 0.205167394, sharpe 0.013651623, fees $6.10
+  (net PnL at 2x fees still +$0.70), **0 rejected**,
   guardrails met, L1 regrade reproduced byte for byte.
-  `action_log_sha256 f1c86668a9e7ec08e9840cb13841ffa53781339a3b1b5aa83383617229195d97`
-  (stable across README-only commits; the per-commit result hash moves
-  with the README text)
-  (process driver: the server's node is v26.13.1 vs local v24.22.1, so
+  `action_log_sha256 fa13942e7c440b42b421934fc29d93cae6b6e955f22bbbba23834cc148ec4674`
+  `result_sha256 810730ff1717ec7f95d53f78d2fcfb10d5d6c2c963e43888ba3cbeed0a699ae1`
+  (process driver: the server's node is v26.13.1 vs local v22.23.4, so
   the server's result hash will differ; the score itself is the bot's).
 - The same numbers come out of an independent wire-level replay of the
-  real bot (own driver, kit harness fill math): +$7.02, 78 trades
-  (41 buys / 37 sells), worst sell -$6.51, fees $5.66, zero rejections
+  real bot (own driver, kit harness fill math): +$6.80, 88 trades
+  (46 buys / 42 sells), worst sell -$6.51, fees $6.10, zero rejections
   of any kind.
 - Cold-start 240-bar blocks (honest race proxy): trades
-  **[14, 6, 2, 4, 25, 38]** — 20+ trades in 2 of 6 blocks; the bot
+  **[14, 6, 6, 12, 21, 32]** — 20+ trades in 2 of 6 blocks; the bot
   qualifies on dev, the race bar depends on race-window volatility.
+  Held-out walk-forward (21 fresh 240-bar proxy windows, never tuned on):
+  15/21 windows hit the 20-trade bar (v1: 7/21).
 - Determinism: two full dev runs of the real bot produce byte-identical
-  action logs (sha256 `996dde8465a7a09d4e089bfaab401015ac38711c916ff764a860ced69f89a2be`).
+  action logs (sha256 `f753a0a88127f7ae3c81370aaaf971e12f3f4802bdf63bc71538da3ebfdeaa04`).
+
+v1 (commit `b6ae1f5`, single 40 bp gate, no break filter) graded
++$7.02 / 78 trades, 1.30% DD, fees $5.66, 0 rejected,
+`action_log_sha256 f1c86668a9e7ec08e9840cb13841ffa53781339a3b1b5aa83383617229195d97`.
+v2 trades $0.22 of dev PnL for the higher trade-bar hit-rate above.
 
 ## Verification note — the quant's +$2.60 does not reproduce, and why
 
@@ -72,14 +90,15 @@ backtest (`validate_final.py` / `final.py`) stores the previous-bar high
 in dollars (`h / 1e5`, ~$59,000) but compares it against closes in raw
 price-scale integers (~5,900,000,000), so `close > previous high` is
 always true and the scalp buys on *every* volatility-gated bar. Fixing
-only that units mismatch in the backtest reproduces this bot exactly:
-+$7.02, 78 trades, 32% win, 1.30% DD, worst -$6.51, fees $5.66. This
-bot implements the design as written (consistent units throughout), which
-beats the buggy-backtest numbers on dev PnL (+$7.02 vs +$2.60) and
-drawdown (1.30% vs 1.55%) with identical race-bar compliance (2 of 6
-cold blocks >= 20 trades). A fill-price exit reference was also tested
-(+$6.46 / 80 trades) and not used: exits are measured from the entry
-decision's close, exactly as the backtest codes them.
+only that units mismatch in the backtest reproduces the v1 bot exactly:
++$7.02, 78 trades, 32% win, 1.30% DD, worst -$6.51, fees $5.66; the v2
+backtest likewise reproduces the v2 bot exactly (+$6.80, 88 trades,
+26% win, 1.42% DD). This bot implements the design as written
+(consistent units throughout), which beats the buggy-backtest numbers on
+dev PnL (+$6.80 vs +$2.60) and drawdown (1.42% vs 1.55%) with identical
+race-bar compliance (2 of 6 cold blocks >= 20 trades). A fill-price exit
+reference was also tested (+$6.46 / 80 trades) and not used: exits are
+measured from the entry decision's close, exactly as the backtest codes them.
 
 ## Files
 
