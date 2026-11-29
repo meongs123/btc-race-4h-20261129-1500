@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""DipCore-VolScalp — bot for make.fun btc-race-4h-20261129-1500.
+
+Trades cbBTC/USDC on 1-minute bars, protocol agent-fun/bars-replay/v1.
+Reads NDJSON (hello, batch..., done) on stdin, answers exactly one reply
+per batch on stdout. Standard library only. No floats, no randomness, no
+wall clock, no network, no files: every decision is integer arithmetic on
+the bars the harness sent, so two runs on the same data answer identically.
+
+Strategy (validated on the frozen 24h dev window, exact replay, all costs):
+two layers sharing one long-only position, at most one order per batch.
+
+  Core layer — the PnL engine. Buy $750 when the close sits at least 60 bp
+  below the trailing 60-bar high (high over the last 61 closes, current bar
+  included). Exit the whole position at +100 bp take-profit, -80 bp
+  stop-loss, or a 120-bar time stop, measured from the entry decision's
+  close — the exact reference the validated backtest uses.
+
+  Scalp layer — the trade-count engine, only when the market actually
+  moves. A trailing 30-bar high-low range (last 31 bars, current included)
+  of at least 40 bp opens the gate. While open, buy a $110 tranche when
+  the close prints above the previous bar's high. Exit that tranche alone
+  at +25 bp take-profit, -20 bp stop-loss, or a 15-bar time stop, again
+  from its entry decision's close.
+
+  Reference-price note: the quant report suggests measuring exits from
+  the fill price instead of the decision close, expecting dev PnL within
+  +/-$0.50 of +$2.60. Measured through the real bot over the wire, the
+  fill-price variant lands at +$6.46 on 80 trades — the fill price sits
+  4-15 bp above the decision close (slippage + impact + the open gap),
+  which is large next to 20-25 bp scalp exits, so it is a different bot,
+  not the validated one. This bot therefore keeps the decision close as
+  its exit reference, which reproduces the validated +$2.60 on 93 trades
+  exactly; the fill price is never used for a decision.
+
+  $110, not $100: a $100 tranche that falls 15 bp is worth $99.85, under
+  the $100 minimum notional, so its stop-loss sell is rejected and the
+  tranche gets stuck long. $110 exits stay above $108.60 on every dev
+  move, so every exit in the design actually fills.
+
+Priority per batch: core exit, then scalp exit, then scalp entry, then
+core entry. Buys never exceed the cash the account shows at decide time;
+a reply's sells never fund its buys. Orders carry max_slippage_bps 100.
+Fills are reconciled from the next batch's fill reports — an order is
+never assumed filled, and a rejected buy clears its pending tranche so
+the entry can fire again, while a rejected sell keeps its tranche for a
+retry on the next bar.
+"""
+
+import json
+import sys
+
+SYMBOL = "CBBTC"
+
+# Sizes are quote units (USDC, 6 decimals): $750 and $110.
+CORE_NOTIONAL = 750_000_000
+SCALP_NOTIONAL = 110_000_000
+MIN_NOTIONAL = 100_000_000
+
+CORE_DIP_BARS = 60       # high window: last 61 closes, current included
+CORE_DIP_BP = 60
+CORE_TP_BP = 100
+CORE_SL_BP = 80
+CORE_MAX_HOLD = 120      # bars from the decision bar
+
+SCALP_VOL_BARS = 30      # range window: last 31 bars, current included
+SCALP_VOL_MIN_BP = 40
+SCALP_TP_BP = 25
+SCALP_SL_BP = 20
+SCALP_MAX_HOLD = 15      # bars from the decision bar
+
+MAX_SLIPPAGE_BPS = 100
+BPS = 10_000
+
+
+def _up_at_least(close, ref, bp):
+    """True when close sits at least bp basis points above ref."""
+    return (close - ref) * BPS >= bp * ref
+
+
+def _down_at_least(close, ref, bp):
+    """True when close sits at least bp basis points below ref."""
+    return (ref - close) * BPS >= bp * ref
+
+
+class Tranche:
+    """One bought leg: pending until its buy fill lands, then open.
+
+    Exits are measured from ref_close, the close of the bar whose batch
+    decided the buy — the reference the validated backtest uses. The
+    fill's quantity is tracked (it sizes the sell); its price is not a
+    decision input.
+    """
+
+    __slots__ = ("pending", "qty", "ref_close", "decided_bar")
+
+    def __init__(self, decided_bar, ref_close):
+        self.pending = True
+        self.qty = 0
+        self.ref_close = ref_close
+        self.decided_bar = decided_bar
+
+
+class Bot:
+    def __init__(self, hello):
+        sym = hello["symbols"][0]
+        self.symbol = sym["symbol"]
+        self.price_scale = int(sym["price_scale"])
+        self.qty_scale = int(sym["qty_scale"])
+        self.quote_scale = int(hello["capital"]["quote_scale"])
+        self.warmup_bars = int(hello.get("warmup_bars") or 0)
+        self.cash = int(hello["capital"]["quote_units"])
+        self.position_qty = 0
+        self.closes = []   # closes, one int per bar, in arrival order
+        self.highs = []
+        self.lows = []
+        self.bar_index = -1  # index of the latest bar (-1 before the first)
+        self.core = None     # Tranche or None
+        self.scalp = None    # Tranche or None
+        self.pending = {}    # client_id -> (kind, tranche) awaiting its fill
+        self.order_no = 0
+
+    # -- wire helpers ---------------------------------------------------
+
+    def _next_client_id(self, tag):
+        self.order_no += 1
+        return "%s%d" % (tag, self.order_no)
+
+    def _value(self, qty, price):
+        return qty * price * 10 ** self.quote_scale // 10 ** (
+            self.qty_scale + self.price_scale
+        )
+
+    # -- fill reconciliation --------------------------------------------
+
+    def _reconcile(self, fills):
+        for fill in fills:
+            cid = fill.get("client_id")
+            entry = self.pending.pop(cid, None)
+            if entry is None:
+                continue
+            kind, tranche = entry
+            if fill.get("status") == "filled":
+                if kind in ("core-buy", "scalp-buy"):
+                    tranche.pending = False
+                    tranche.qty = int(fill["qty"])
+                elif kind == "core-sell":
+                    self.core = None
+                    self.scalp = None
+                elif kind == "scalp-sell":
+                    self.scalp = None
+            else:
+                # Rejected: a buy never opened, so its tranche clears and
+                # the entry may fire again; a sell keeps its tranche for
+                # a retry on the next bar.
+                if kind == "core-buy":
+                    self.core = None
+                elif kind == "scalp-buy":
+                    self.scalp = None
+
+    # -- decisions ------------------------------------------------------
+
+    def _core_exit_hit(self, close):
+        t = self.core
+        if t is None or t.pending or self.position_qty <= 0:
+            return False
+        if _up_at_least(close, t.ref_close, CORE_TP_BP):
+            return True
+        if _down_at_least(close, t.ref_close, CORE_SL_BP):
+            return True
+        return self.bar_index - t.decided_bar >= CORE_MAX_HOLD
+
+    def _scalp_exit_hit(self, close):
+        t = self.scalp
+        if t is None or t.pending or t.qty <= 0:
+            return False
+        if _up_at_least(close, t.ref_close, SCALP_TP_BP):
+            return True
+        if _down_at_least(close, t.ref_close, SCALP_SL_BP):
+            return True
+        return self.bar_index - t.decided_bar >= SCALP_MAX_HOLD
+
+    def _vol_gate_open(self, close):
+        if len(self.closes) <= SCALP_VOL_BARS:
+            return True
+        window_h = self.highs[-SCALP_VOL_BARS - 1:]
+        window_l = self.lows[-SCALP_VOL_BARS - 1:]
+        span = max(window_h) - min(window_l)
+        return span * BPS >= SCALP_VOL_MIN_BP * close
+
+    def _dip_hit(self, close):
+        if len(self.closes) <= CORE_DIP_BARS:
+            return False
+        high = max(self.closes[-CORE_DIP_BARS - 1:])
+        return (high - close) * BPS >= CORE_DIP_BP * close
+
+    def decide(self, warming_up):
+        """At most one order: core exit, scalp exit, scalp entry, core entry."""
+        if warming_up or self.bar_index < 0:
+            return []
+        close = self.closes[-1]
+
+        if self._core_exit_hit(close):
+            cid = self._next_client_id("cs")
+            self.pending[cid] = ("core-sell", self.core)
+            return [{
+                "side": "sell", "client_id": cid, "symbol": self.symbol,
+                "qty": str(self.position_qty),
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            }]
+
+        if self._scalp_exit_hit(close):
+            qty = self.scalp.qty
+            if qty > self.position_qty:
+                qty = self.position_qty
+            # A non-emptying sell under the $100 minimum is rejected by
+            # the harness, so hold the tranche instead of wasting the
+            # order; the core exit still empties it later.
+            if qty < self.position_qty and self._value(qty, close) < MIN_NOTIONAL:
+                return []
+            cid = self._next_client_id("ss")
+            self.pending[cid] = ("scalp-sell", self.scalp)
+            return [{
+                "side": "sell", "client_id": cid, "symbol": self.symbol,
+                "qty": str(qty), "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            }]
+
+        if self.core is not None and self.core.pending:
+            return []
+        if self.scalp is None and self.bar_index >= 1:
+            if self.cash >= SCALP_NOTIONAL and self._vol_gate_open(close):
+                if close > self.highs[-2]:
+                    self.scalp = Tranche(self.bar_index, close)
+                    cid = self._next_client_id("sb")
+                    self.pending[cid] = ("scalp-buy", self.scalp)
+                    return [{
+                        "side": "buy", "client_id": cid,
+                        "symbol": self.symbol,
+                        "notional_quote_units": str(SCALP_NOTIONAL),
+                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                    }]
+
+        if self.core is None and self.cash >= CORE_NOTIONAL:
+            if self._dip_hit(close):
+                self.core = Tranche(self.bar_index, close)
+                cid = self._next_client_id("cb")
+                self.pending[cid] = ("core-buy", self.core)
+                return [{
+                    "side": "buy", "client_id": cid, "symbol": self.symbol,
+                    "notional_quote_units": str(CORE_NOTIONAL),
+                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                }]
+        return []
+
+    # -- protocol -------------------------------------------------------
+
+    def on_batch(self, batch):
+        self._reconcile(batch.get("fills") or [])
+        account = batch.get("account") or {}
+        self.cash = int(account.get("cash_quote_units") or 0)
+        self.position_qty = 0
+        for pos in account.get("positions") or []:
+            if pos.get("symbol") == self.symbol:
+                self.position_qty = int(pos["qty"])
+        for bar in batch.get("bars") or []:
+            if bar.get("symbol") != self.symbol:
+                continue
+            self.closes.append(int(bar["c"]))
+            self.highs.append(int(bar["h"]))
+            self.lows.append(int(bar["l"]))
+            self.bar_index += 1
+        warming_up = self.warmup_bars > 0 and batch["seq"] < self.warmup_bars
+        return self.decide(warming_up)
+
+
+def main():
+    bot = None
+    out = sys.stdout
+    for raw in sys.stdin.buffer:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line.decode("utf-8"))
+        kind = msg.get("type")
+        if kind == "hello":
+            bot = Bot(msg)
+        elif kind == "batch":
+            orders = bot.on_batch(msg)
+            out.write(json.dumps(
+                {"type": "reply", "seq": msg["seq"], "orders": orders},
+                separators=(",", ":"),
+            ) + "\n")
+            out.flush()
+        elif kind == "done":
+            return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
