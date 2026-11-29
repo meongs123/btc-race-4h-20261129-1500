@@ -44,17 +44,23 @@ replies.
 
 ## Local grade (dev window, 1,440 bars)
 
-Run through the real bot over the `agent-fun/bars-replay/v1` wire with
-the kit harness's exact fill math:
+`grade-local --driver process` on the kit (Python 3.13.18):
 
-- Net PnL **+$7.02**, **78 trades** (41 buys / 37 sells), win rate 32%,
-  max drawdown **1.30%**, worst sell -$6.51, fees $5.66.
+- Net PnL **7.020129 USDC**, **78 trades**, win rate 0.22, max drawdown
+  **1.30%**, fees $5.66 (net PnL at 2x fees still +$1.36), **0 rejected**,
+  guardrails met, L1 regrade reproduced byte for byte.
+  `result_sha256 269082da92fa5a373ef0a1a0f8cfc8cedabe944a780cd8f27b18ca1c73602890`
+  (process driver: the server's node is v26.13.1 vs local v24.22.1, so
+  the server's result hash will differ; the score itself is the bot's).
+- The same numbers come out of an independent wire-level replay of the
+  real bot (own driver, kit harness fill math): +$7.02, 78 trades
+  (41 buys / 37 sells), worst sell -$6.51, fees $5.66, zero rejections
+  of any kind.
 - Cold-start 240-bar blocks (honest race proxy): trades
   **[14, 6, 2, 4, 25, 38]** — 20+ trades in 2 of 6 blocks; the bot
   qualifies on dev, the race bar depends on race-window volatility.
-- Determinism: two full dev runs produce byte-identical action logs
-  (sha256 `996dde8465a7a09d4e089bfaab401015ac38711c916ff764a860ced69f89a2be`).
-- Zero rejected orders of any kind on the dev replay.
+- Determinism: two full dev runs of the real bot produce byte-identical
+  action logs (sha256 `996dde8465a7a09d4e089bfaab401015ac38711c916ff764a860ced69f89a2be`).
 
 ## Verification note — the quant's +$2.60 does not reproduce, and why
 
