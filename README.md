@@ -17,7 +17,7 @@ in dip-riding with a long-enough hold plus a volatility-gated scalp for
 trade count. Two layers share one long-only position, at most one order
 per batch:
 
-- **Core (the PnL engine):** buy **$750** when the close sits **60+ bp
+- **Core (the PnL engine):** buy **$500** when the close sits **60+ bp
   below the trailing 60-bar high** (max close over the last 61 closes).
   Exit the whole position at **+100 bp** take-profit, **-80 bp**
   stop-loss, or a **120-bar** time stop, all measured from the entry
@@ -55,27 +55,40 @@ replies.
 ## Local grade (dev window, 1,440 bars)
 
 `grade-local --driver process` on the kit (Python 3.13.18), commit
-`971bce1` (v2):
+`67d4097` (C14: B7 with the core cut $750 -> $500):
 
-- Net PnL **6.801153 USDC**, **88 trades**, win rate 0.20, max drawdown
-  **1.42%**, exposure 0.205167394, sharpe 0.013651623, fees $6.10
-  (net PnL at 2x fees still +$0.70), **0 rejected**,
+- Net PnL **4.499774 USDC**, **88 trades**, win rate 0.20, max drawdown
+  **1.06%**, exposure 0.147792296, sharpe 0.013091155, fees $5.30
+  (net PnL at 2x fees -$0.80), **0 rejected**,
   guardrails met, L1 regrade reproduced byte for byte.
-  `action_log_sha256 fa13942e7c440b42b421934fc29d93cae6b6e955f22bbbba23834cc148ec4674`
-  `result_sha256 810730ff1717ec7f95d53f78d2fcfb10d5d6c2c963e43888ba3cbeed0a699ae1`
+  `action_log_sha256 572b1afdfcd94103c1772dc3d47400ac8e071a245718e2428e6157701cc6093d`
+  `result_sha256 a826edfecdeba4d6eeb109aa12b00193e5881ff05656555ccabc59f0f129805a`
   (process driver: the server's node is v26.13.1 vs local v22.23.4, so
   the server's result hash will differ; the score itself is the bot's).
 - The same numbers come out of an independent wire-level replay of the
-  real bot (own driver, kit harness fill math): +$6.80, 88 trades
-  (46 buys / 42 sells), worst sell -$6.51, fees $6.10, zero rejections
+  real bot (own driver, kit harness fill math): +$4.50, 88 trades
+  (46 buys / 42 sells), worst sell -$3.88, fees $5.30, zero rejections
   of any kind.
 - Cold-start 240-bar blocks (honest race proxy): trades
-  **[14, 6, 6, 12, 21, 32]** — 20+ trades in 2 of 6 blocks; the bot
-  qualifies on dev, the race bar depends on race-window volatility.
+  **[14, 6, 6, 12, 21, 32]** — 20+ trades in 2 of 6 blocks; block PnLs
+  [-$0.60, -$0.67, -$0.53, -$1.23, -$6.98, +$8.25], total -$1.76.
+  The trade counts are identical to B7's (core size changes no trade
+  decision); the bot qualifies on dev, the race bar depends on
+  race-window volatility.
   Held-out walk-forward (21 fresh 240-bar proxy windows, never tuned on):
-  15/21 windows hit the 20-trade bar (v1: 7/21).
+  15/21 windows hit the 20-trade bar (v1: 7/21) — Red Team's
+  measurement (independent re-run, 30 Nov 2026); the builder did not
+  re-run held-out for selection.
 - Determinism: two full dev runs of the real bot produce byte-identical
-  action logs (sha256 `f753a0a88127f7ae3c81370aaaf971e12f3f4802bdf63bc71538da3ebfdeaa04`).
+  action logs (sha256 `889ec62db70e43396c5b33b0d8d6a6e62fb6d86024ea5644fde3ac8ed5138d7b`).
+
+B7 (commit `971bce1`, $750 core) graded +$6.80 / 88 trades, 1.42% DD,
+fees $6.10, 0 rejected,
+`action_log_sha256 fa13942e7c440b42b421934fc29d93cae6b6e955f22bbbba23834cc148ec4674`.
+C14 trades $2.30 of dev PnL for the better worst-decile and drawdown
+(held-out worst-decile -$10.98 vs B7's -$16.48, worst DD 2.81% vs 4.28%
+— Red Team's measurements); it is the rule-winner under the tuning
+plan's stated selection rule (best worst-decile at hit-rate >= 50%).
 
 v1 (commit `b6ae1f5`, single 40 bp gate, no break filter) graded
 +$7.02 / 78 trades, 1.30% DD, fees $5.66, 0 rejected,

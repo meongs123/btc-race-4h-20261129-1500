@@ -10,7 +10,7 @@ the bars the harness sent, so two runs on the same data answer identically.
 Strategy (validated on the frozen 24h dev window, exact replay, all costs):
 two layers sharing one long-only position, at most one order per batch.
 
-  Core layer — the PnL engine. Buy $750 when the close sits at least 60 bp
+  Core layer — the PnL engine. Buy $500 when the close sits at least 60 bp
   below the trailing 60-bar high (high over the last 61 closes, current bar
   included). Exit the whole position at +100 bp take-profit, -80 bp
   stop-loss, or a 120-bar time stop, measured from the entry decision's
@@ -41,11 +41,10 @@ two layers sharing one long-only position, at most one order per batch.
   the decision close (slippage + impact + the open gap), which is large
   next to 20-25 bp scalp exits, so it is a different bot, not the validated
   one. This bot therefore keeps the decision close as its exit reference,
-  which reproduces the validated +$6.80 on 88 trades exactly (v2; v1's
-  +$7.02 on 78 trades used the single 40 bp gate with no break filter);
-  the fill price is never used for a decision. (The quant report's
-  +$2.60 / 93 trades was a units bug — prev-high stored in dollars,
-  compared against raw-int closes — and does not reproduce.)
+  which reproduces the validated +$4.50 on 88 trades exactly (C14, core
+  $500; B7's +$6.80 on 88 trades used a $750 core, v1's +$7.02 on 78 trades
+  used the single 40 bp gate with no break filter);
+  the fill price is never used for a decision.
 
   $110, not $100: a $100 tranche that falls 15 bp is worth $99.85, under
   the $100 minimum notional, so its stop-loss sell is rejected and the
