@@ -23,17 +23,19 @@ two layers sharing one long-only position, at most one order per batch.
   at +25 bp take-profit, -20 bp stop-loss, or a 15-bar time stop, again
   from its entry decision's close.
 
-  Quiet-window tier (v2 tuning, 29 Nov 2026): when the 30-bar range sits
-  in [20, 40) bp AND the close breaks the previous bar's high by at least
-  2 bp, the gate opens for a quick scalp instead — same $110 tranche, but
-  tighter exits (+20 bp / -15 bp / 10-bar stop), so the extra trades taken
-  in quiet windows exit fast. Every scalp entry, either tier, additionally
-  requires the close to clear the previous bar's high by at least 3 bp,
-  which filters noise breakouts where the close merely ticks over the high.
-  (Walk-forward evidence: the 3 bp break filter lifts dev PnL while the
-  two-tier gate lifts the trade-bar hit-rate; the pacing safeguard and
-  dynamic sizing were tested and rejected — pacing bled dev PnL, dynamic
-  sizing went negative on dev.)
+  Quiet-window tier (v2 tuning, 29 Nov 2026; V5 floor, 30 Nov 2026):
+  when the 30-bar range sits in [10, 40) bp, the gate opens for a quick
+  scalp instead — same $110 tranche, but tighter exits (+20 bp / -15 bp /
+  10-bar stop), so the extra trades taken in quiet windows exit fast.
+  Every scalp entry, either tier, additionally requires the close to
+  clear the previous bar's high by at least 2 bp, which filters noise
+  breakouts where the close merely ticks over the high.
+  (Walk-forward evidence: the break filter lifts dev PnL while the
+  two-tier gate lifts the trade-bar hit-rate; V5's tier-2 floor 20→10 bp
+  and break 3→2 bp lift cold dev blocks meeting the 20-trade bar from
+  2/6 to 4/6, at a dev-PnL cost of +$4.50→+$0.38. The pacing safeguard
+  and dynamic sizing were tested and rejected — pacing bled dev PnL,
+  dynamic sizing went negative on dev.)
 
   Reference-price note: exits are measured from the decision close, not
   the fill price. The fill-price variant was measured through the real bot
@@ -82,12 +84,12 @@ SCALP_TP_BP = 25
 SCALP_SL_BP = 20
 SCALP_MAX_HOLD = 15      # bars from the decision bar
 
-# v2 two-tier gate (tuning candidate B7): tier 2 opens at a 20-40 bp range
-# with a >= 2 bp break, quick exits; every scalp entry needs a >= 3 bp
-# break over the previous bar's high.
-SCALP_TIER2_MIN_BP = 20
-SCALP_TIER2_BREAK_BP = 2
-SCALP_BREAK_MIN_BP = 3
+# v2 two-tier gate (tuning candidate B7; V5, 30 Nov 2026): tier 2 opens
+# at a 10-40 bp range, quick exits; every scalp entry needs a >= 2 bp
+# break over the previous bar's high (checked once, in decide — the old
+# separate tier-2 break check was redundant and is removed).
+SCALP_TIER2_MIN_BP = 10
+SCALP_BREAK_MIN_BP = 2
 QUICK_TP_BP = 20
 QUICK_SL_BP = 15
 QUICK_MAX_HOLD = 10     # bars from the decision bar
@@ -221,18 +223,18 @@ class Bot:
 
     def _scalp_gate(self, close):
         """Return (open, quick). Tier 1: range >= 40 bp, normal exits.
-        Tier 2 (quiet window): range in [20, 40) bp AND the close breaks
-        the previous bar's high by >= 2 bp, quick exits. Before bar 30
-        the gate is open (v1 behaviour)."""
+        Tier 2 (quiet window): range in [10, 40) bp, quick exits.
+        The break filter is NOT checked here — decide applies the
+        >= 2 bp break to every scalp entry, so a second check here
+        would be redundant. Before bar 30 the gate is open
+        (v1 behaviour)."""
         rng = self._range_bp(close)
         if rng is None:
             return True, False
         if rng >= SCALP_VOL_MIN_BP:
             return True, False
         if rng >= SCALP_TIER2_MIN_BP:
-            prev_high = self.highs[-2]
-            if (close - prev_high) * BPS >= SCALP_TIER2_BREAK_BP * prev_high:
-                return True, True
+            return True, True
         return False, False
 
     def _dip_hit(self, close):
@@ -279,7 +281,7 @@ class Bot:
                 gate_open, quick = self._scalp_gate(close)
                 prev_high = self.highs[-2]
                 # Every scalp entry needs a genuine break: the close must
-                # clear the previous bar's high by >= 3 bp (noise filter).
+                # clear the previous bar's high by >= 2 bp (noise filter).
                 if (gate_open and (close - prev_high) * BPS
                         >= SCALP_BREAK_MIN_BP * prev_high):
                     if quick:
