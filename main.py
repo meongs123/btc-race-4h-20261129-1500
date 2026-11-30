@@ -66,8 +66,8 @@ import sys
 
 SYMBOL = "CBBTC"
 
-# Sizes are quote units (USDC, 6 decimals): $750 and $110.
-CORE_NOTIONAL = 750_000_000
+# Sizes are quote units (USDC, 6 decimals): $500 and $110.
+CORE_NOTIONAL = 500_000_000
 SCALP_NOTIONAL = 110_000_000
 MIN_NOTIONAL = 100_000_000
 
